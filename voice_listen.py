@@ -91,6 +91,7 @@ _speech_started = False
 _stopping = False
 _capture_deadline: asyncio.Task | None = None
 _client: APIClient | None = None
+_http: ClientSession | None = None
 _tts_cache: dict[str, bytes] = {}
 _local_ip: str = ""
 
@@ -235,6 +236,7 @@ async def on_audio(data: bytes) -> None:
 
 async def _chat(text: str) -> str:
     """Send `text` to an OpenAI-compatible chat endpoint and return the reply."""
+    assert _http is not None
     headers = {"Content-Type": "application/json"}
     if LLM_API_KEY:
         headers["Authorization"] = f"Bearer {LLM_API_KEY}"
@@ -247,11 +249,9 @@ async def _chat(text: str) -> str:
         "stream": False,
     }
     url = f"{LLM_BASE_URL.rstrip('/')}/chat/completions"
-    timeout = ClientTimeout(total=LLM_TIMEOUT_S)
-    async with ClientSession(timeout=timeout) as session:
-        async with session.post(url, json=payload, headers=headers) as resp:
-            resp.raise_for_status()
-            body = await resp.json()
+    async with _http.post(url, json=payload, headers=headers) as resp:
+        resp.raise_for_status()
+        body = await resp.json()
     return body["choices"][0]["message"]["content"].strip()
 
 
@@ -319,9 +319,10 @@ async def on_stop(abort: bool) -> None:
 
 
 async def main() -> None:
-    global _client, _local_ip
+    global _client, _http, _local_ip
     _local_ip = _local_ip_for(HOST)
     runner = await _start_http_server()
+    _http = ClientSession(timeout=ClientTimeout(total=LLM_TIMEOUT_S))
 
     _client = APIClient(HOST, 6053, "", noise_psk=PSK)
     client = _client
@@ -349,6 +350,7 @@ async def main() -> None:
     finally:
         unsub()
         await client.disconnect()
+        await _http.close()
         await runner.cleanup()
         print("\n👋 Disconnected", flush=True)
 
