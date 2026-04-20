@@ -136,6 +136,29 @@ def _load_piper():
     return _piper
 
 
+def _transcribe(pcm: bytes) -> tuple[str, str]:
+    """Run Whisper synchronously, return (text, detected_language)."""
+    buf = BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(pcm)
+    buf.seek(0)
+    model = _load_whisper()
+    segments, info = model.transcribe(
+        buf,
+        language=None,
+        vad_filter=False,
+        beam_size=1,
+        best_of=1,
+        condition_on_previous_text=False,
+        without_timestamps=True,
+    )
+    text = " ".join(s.text for s in segments).strip()
+    return text, info.language
+
+
 def _synthesize_wav(text: str) -> bytes:
     """Run Piper synchronously, return a complete WAV file as bytes."""
     voice = _load_piper()
@@ -287,17 +310,9 @@ async def on_stop(abort: bool) -> None:
         return
     pcm = bytes(_buffer)
     _buffer.clear()
-    buf = BytesIO()
-    with wave.open(buf, "wb") as w:
-        w.setnchannels(1)
-        w.setsampwidth(2)
-        w.setframerate(16000)
-        w.writeframes(pcm)
-    buf.seek(0)
-    model = _load_whisper()
-    segments, info = model.transcribe(buf, language=None, vad_filter=False)
-    text = " ".join(s.text for s in segments).strip()
-    print(f"📝 [{info.language}] {text!r}", flush=True)
+    loop = asyncio.get_running_loop()
+    text, language = await loop.run_in_executor(None, _transcribe, pcm)
+    print(f"📝 [{language}] {text!r}", flush=True)
     _client.send_voice_assistant_event(E.VOICE_ASSISTANT_STT_END, {"text": text})
     _client.send_voice_assistant_event(E.VOICE_ASSISTANT_INTENT_START, None)
     if text:
