@@ -95,7 +95,7 @@ _tts_cache: dict[str, bytes] = {}
 _local_ip: str = ""
 
 MAX_CAPTURE_SECONDS = 15.0
-SILENCE_MS = 800  # how much trailing silence ends the utterance
+SILENCE_MS = 500  # how much trailing silence ends the utterance
 
 
 def _load_whisper():
