@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# Piper / Whisper model files (downloaded at runtime)
+models/
+*.onnx
+*.onnx.json
+
+# Editor / OS
+.DS_Store
+.vscode/
+.idea/
+*.swp
