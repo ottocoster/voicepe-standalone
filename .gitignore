@@ -15,3 +15,7 @@ models/
 .vscode/
 .idea/
 *.swp
+
+# Local secrets / config
+.env
+.env.local

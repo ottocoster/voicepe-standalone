@@ -29,18 +29,58 @@ from io import BytesIO
 from pathlib import Path
 
 import numpy as np
-from aiohttp import web
+from aiohttp import ClientSession, ClientTimeout, web
 
 from aioesphomeapi import APIClient, VoiceAssistantEventType as E
 
-HOST = os.environ.get("VOICE_HOST", "192.168.1.231")
-PSK = os.environ.get("VOICE_PSK", "bOMy2gw6L4GSfLf4XGCYNXHUfSLw2hU6OmpNL4puCHg=")
+
+def _load_dotenv(path: Path) -> None:
+    """Tiny .env loader: KEY=VALUE per line, # comments, optional surrounding quotes.
+
+    Existing environment variables win, so shell overrides still work.
+    """
+    if not path.is_file():
+        return
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        os.environ.setdefault(key, value)
+
+
+_load_dotenv(Path(__file__).parent / ".env")
+
+
+def _require(name: str) -> str:
+    value = os.environ.get(name)
+    if not value:
+        raise SystemExit(f"❌ {name} not set — put it in .env (see .env.example)")
+    return value
+
+
+HOST = _require("VOICE_HOST")
+PSK = _require("VOICE_PSK")
 MODEL_SIZE = os.environ.get("WHISPER_MODEL", "small")
 PIPER_MODEL = os.environ.get(
     "PIPER_MODEL",
     str(Path(__file__).parent / "models" / "en_US-lessac-medium.onnx"),
 )
 TTS_PORT = int(os.environ.get("TTS_PORT", "8765"))
+
+LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "http://localhost:11434/v1")
+LLM_MODEL = os.environ.get("LLM_MODEL", "llama3.2")
+LLM_API_KEY = os.environ.get("LLM_API_KEY", "")
+LLM_SYSTEM_PROMPT = os.environ.get(
+    "LLM_SYSTEM_PROMPT",
+    "You are a concise voice assistant. Reply in one or two short sentences "
+    "of plain prose — no markdown, lists, or emoji — suitable for text-to-speech.",
+)
+LLM_TIMEOUT_S = float(os.environ.get("LLM_TIMEOUT_S", "30"))
 
 _buffer = bytearray()
 _chunks = 0
@@ -193,6 +233,28 @@ async def on_audio(data: bytes) -> None:
             return
 
 
+async def _chat(text: str) -> str:
+    """Send `text` to an OpenAI-compatible chat endpoint and return the reply."""
+    headers = {"Content-Type": "application/json"}
+    if LLM_API_KEY:
+        headers["Authorization"] = f"Bearer {LLM_API_KEY}"
+    payload = {
+        "model": LLM_MODEL,
+        "messages": [
+            {"role": "system", "content": LLM_SYSTEM_PROMPT},
+            {"role": "user", "content": text},
+        ],
+        "stream": False,
+    }
+    url = f"{LLM_BASE_URL.rstrip('/')}/chat/completions"
+    timeout = ClientTimeout(total=LLM_TIMEOUT_S)
+    async with ClientSession(timeout=timeout) as session:
+        async with session.post(url, json=payload, headers=headers) as resp:
+            resp.raise_for_status()
+            body = await resp.json()
+    return body["choices"][0]["message"]["content"].strip()
+
+
 async def _speak(text: str) -> None:
     """Synthesize `text` with Piper, stash the WAV, and tell the device to fetch it."""
     assert _client is not None
@@ -238,8 +300,17 @@ async def on_stop(abort: bool) -> None:
     print(f"📝 [{info.language}] {text!r}", flush=True)
     _client.send_voice_assistant_event(E.VOICE_ASSISTANT_STT_END, {"text": text})
     _client.send_voice_assistant_event(E.VOICE_ASSISTANT_INTENT_START, None)
+    if text:
+        try:
+            reply = await _chat(text)
+        except Exception as exc:
+            print(f"⚠️  LLM failed: {exc!r}", flush=True)
+            reply = "Sorry, I couldn't reach the language model."
+        else:
+            print(f"💬 {reply!r}", flush=True)
+    else:
+        reply = "I didn't catch that."
     _client.send_voice_assistant_event(E.VOICE_ASSISTANT_INTENT_END, None)
-    reply = f"You said: {text}" if text else "I didn't catch that."
     try:
         await _speak(reply)
     except Exception as exc:
