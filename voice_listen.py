@@ -20,11 +20,14 @@ The device will echo the transcription back through its speaker.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import signal
 import socket
+import struct
 import uuid
 import wave
+from collections.abc import AsyncIterator
 from io import BytesIO
 from pathlib import Path
 
@@ -92,7 +95,7 @@ _stopping = False
 _capture_deadline: asyncio.Task | None = None
 _client: APIClient | None = None
 _http: ClientSession | None = None
-_tts_cache: dict[str, bytes] = {}
+_tts_streams: dict[str, asyncio.Queue[bytes | None]] = {}
 _local_ip: str = ""
 
 MAX_CAPTURE_SECONDS = 15.0
@@ -159,21 +162,30 @@ def _transcribe(pcm: bytes) -> tuple[str, str]:
     return text, info.language
 
 
-def _synthesize_wav(text: str) -> bytes:
-    """Run Piper synchronously, return a complete WAV file as bytes."""
-    voice = _load_piper()
-    chunks = list(voice.synthesize(text))
-    if not chunks:
-        raise RuntimeError("Piper produced no audio")
-    first = chunks[0]
-    pcm = b"".join(c.audio_int16_bytes for c in chunks)
-    buf = BytesIO()
-    with wave.open(buf, "wb") as w:
-        w.setnchannels(first.sample_channels)
-        w.setsampwidth(first.sample_width)
-        w.setframerate(first.sample_rate)
-        w.writeframes(pcm)
-    return buf.getvalue()
+def _wav_stream_header(sample_rate: int, channels: int, sample_width: int) -> bytes:
+    """WAV header with placeholder RIFF/data sizes, suitable for chunked streaming.
+
+    ffmpeg (and the ESPHome audio pipeline on top of it) accepts the max-u32
+    placeholder and reads until EOF.
+    """
+    byte_rate = sample_rate * channels * sample_width
+    block_align = channels * sample_width
+    return (
+        b"RIFF" + struct.pack("<I", 0xFFFFFFFF) + b"WAVE"
+        + b"fmt " + struct.pack(
+            "<IHHIIHH", 16, 1, channels, sample_rate, byte_rate, block_align, sample_width * 8
+        )
+        + b"data" + struct.pack("<I", 0xFFFFFFFF)
+    )
+
+
+def _extract_sentence(buf: str) -> tuple[str | None, str]:
+    """If `buf` contains a sentence-ending punctuation followed by whitespace,
+    return (sentence, rest). Otherwise (None, buf)."""
+    for i, c in enumerate(buf):
+        if c in ".!?" and i + 1 < len(buf) and buf[i + 1].isspace():
+            return buf[: i + 1].strip(), buf[i + 2 :]
+    return None, buf
 
 
 def _local_ip_for(target: str) -> str:
@@ -185,13 +197,24 @@ def _local_ip_for(target: str) -> str:
         s.close()
 
 
-async def _tts_handler(request: web.Request) -> web.Response:
+async def _tts_handler(request: web.Request) -> web.StreamResponse:
     token = request.match_info["token"]
-    data = _tts_cache.pop(token, None)
-    if data is None:
+    queue = _tts_streams.pop(token, None)
+    if queue is None:
         return web.Response(status=404, text="gone")
-    print(f"📤 Serving TTS {token} ({len(data)} bytes) to {request.remote}", flush=True)
-    return web.Response(body=data, content_type="audio/wav")
+    resp = web.StreamResponse(status=200, headers={"Content-Type": "audio/wav"})
+    resp.enable_chunked_encoding()
+    await resp.prepare(request)
+    total = 0
+    while True:
+        chunk = await queue.get()
+        if chunk is None:
+            break
+        await resp.write(chunk)
+        total += len(chunk)
+    await resp.write_eof()
+    print(f"📤 Served TTS {token} ({total} bytes) to {request.remote}", flush=True)
+    return resp
 
 
 async def _start_http_server() -> web.AppRunner:
@@ -257,8 +280,8 @@ async def on_audio(data: bytes) -> None:
             return
 
 
-async def _chat(text: str) -> str:
-    """Send `text` to an OpenAI-compatible chat endpoint and return the reply."""
+async def _chat_stream(text: str) -> AsyncIterator[str]:
+    """Stream content deltas from an OpenAI-compatible chat endpoint."""
     assert _http is not None
     headers = {"Content-Type": "application/json"}
     if LLM_API_KEY:
@@ -269,26 +292,106 @@ async def _chat(text: str) -> str:
             {"role": "system", "content": LLM_SYSTEM_PROMPT},
             {"role": "user", "content": text},
         ],
-        "stream": False,
+        "stream": True,
     }
     url = f"{LLM_BASE_URL.rstrip('/')}/chat/completions"
     async with _http.post(url, json=payload, headers=headers) as resp:
         resp.raise_for_status()
-        body = await resp.json()
-    return body["choices"][0]["message"]["content"].strip()
+        async for raw in resp.content:
+            line = raw.strip()
+            if not line or not line.startswith(b"data:"):
+                continue
+            data = line[5:].strip()
+            if data == b"[DONE]":
+                return
+            try:
+                obj = json.loads(data)
+            except json.JSONDecodeError:
+                continue
+            choices = obj.get("choices") or []
+            if not choices:
+                continue
+            delta = (choices[0].get("delta") or {}).get("content")
+            if delta:
+                yield delta
+
+
+async def _speak_stream(tokens: AsyncIterator[str]) -> str:
+    """Consume `tokens`, synthesize per sentence, stream a chunked WAV to the device.
+
+    Sends TTS_START/TTS_END as soon as the first sentence is synthesized, so the
+    device starts fetching (and playing) while the rest of the reply is still being
+    generated. Returns the full reply text collected so far (for logging)."""
+    assert _client is not None
+    voice = _load_piper()
+    loop = asyncio.get_running_loop()
+
+    key = uuid.uuid4().hex
+    queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+    _tts_streams[key] = queue
+    url = f"http://{_local_ip}:{TTS_PORT}/tts/{key}.wav"
+
+    parts: list[str] = []
+    buffer = ""
+    header_sent = False
+    started = False
+
+    def _synth(sentence: str) -> list:
+        return list(voice.synthesize(sentence))
+
+    async def _push(sentence: str) -> None:
+        nonlocal header_sent, started
+        chunks = await loop.run_in_executor(None, _synth, sentence)
+        if not chunks:
+            return
+        if not header_sent:
+            first = chunks[0]
+            await queue.put(
+                _wav_stream_header(first.sample_rate, first.sample_channels, first.sample_width)
+            )
+            header_sent = True
+        pcm = b"".join(c.audio_int16_bytes for c in chunks)
+        if pcm:
+            await queue.put(pcm)
+        if not started:
+            started = True
+            _client.send_voice_assistant_event(E.VOICE_ASSISTANT_TTS_START, {"text": sentence})
+            _client.send_voice_assistant_event(E.VOICE_ASSISTANT_TTS_END, {"url": url})
+            print(f"🔊 Streaming TTS via {url}", flush=True)
+
+    try:
+        try:
+            async for delta in tokens:
+                buffer += delta
+                parts.append(delta)
+                while True:
+                    sentence, remainder = _extract_sentence(buffer)
+                    if sentence is None:
+                        break
+                    buffer = remainder
+                    if sentence:
+                        await _push(sentence)
+            tail = buffer.strip()
+            if tail:
+                await _push(tail)
+        except Exception:
+            if not started:
+                raise
+            print("⚠️  LLM stream failed mid-playback; truncating reply.", flush=True)
+    finally:
+        if started:
+            await queue.put(None)
+        else:
+            _tts_streams.pop(key, None)
+
+    return "".join(parts).strip()
 
 
 async def _speak(text: str) -> None:
-    """Synthesize `text` with Piper, stash the WAV, and tell the device to fetch it."""
-    assert _client is not None
-    _client.send_voice_assistant_event(E.VOICE_ASSISTANT_TTS_START, {"text": text})
-    loop = asyncio.get_running_loop()
-    wav = await loop.run_in_executor(None, _synthesize_wav, text)
-    token = uuid.uuid4().hex
-    _tts_cache[token] = wav
-    url = f"http://{_local_ip}:{TTS_PORT}/tts/{token}.wav"
-    print(f"🔊 Speaking {text!r} via {url}", flush=True)
-    _client.send_voice_assistant_event(E.VOICE_ASSISTANT_TTS_END, {"url": url})
+    """One-shot speak — wraps `text` as a single-token stream."""
+    async def _once() -> AsyncIterator[str]:
+        yield text
+    await _speak_stream(_once())
 
 
 async def on_stop(abort: bool) -> None:
@@ -315,21 +418,29 @@ async def on_stop(abort: bool) -> None:
     print(f"📝 [{language}] {text!r}", flush=True)
     _client.send_voice_assistant_event(E.VOICE_ASSISTANT_STT_END, {"text": text})
     _client.send_voice_assistant_event(E.VOICE_ASSISTANT_INTENT_START, None)
+    _client.send_voice_assistant_event(E.VOICE_ASSISTANT_INTENT_END, None)
     if text:
         try:
-            reply = await _chat(text)
+            reply = await _speak_stream(_chat_stream(text))
         except Exception as exc:
-            print(f"⚠️  LLM failed: {exc!r}", flush=True)
-            reply = "Sorry, I couldn't reach the language model."
+            print(f"⚠️  LLM/TTS failed: {exc!r}", flush=True)
+            try:
+                await _speak("Sorry, I couldn't reach the language model.")
+            except Exception as exc2:
+                print(f"⚠️  TTS fallback also failed: {exc2!r}", flush=True)
         else:
-            print(f"💬 {reply!r}", flush=True)
+            if reply:
+                print(f"💬 {reply!r}", flush=True)
+            else:
+                try:
+                    await _speak("Sorry, I got an empty reply.")
+                except Exception as exc:
+                    print(f"⚠️  TTS failed: {exc!r}", flush=True)
     else:
-        reply = "I didn't catch that."
-    _client.send_voice_assistant_event(E.VOICE_ASSISTANT_INTENT_END, None)
-    try:
-        await _speak(reply)
-    except Exception as exc:
-        print(f"⚠️  TTS failed: {exc!r}", flush=True)
+        try:
+            await _speak("I didn't catch that.")
+        except Exception as exc:
+            print(f"⚠️  TTS failed: {exc!r}", flush=True)
     _client.send_voice_assistant_event(E.VOICE_ASSISTANT_RUN_END, None)
 
 
