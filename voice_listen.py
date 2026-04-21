@@ -80,8 +80,9 @@ LLM_MODEL = os.environ.get("LLM_MODEL", "llama3.2")
 LLM_API_KEY = os.environ.get("LLM_API_KEY", "")
 LLM_SYSTEM_PROMPT = os.environ.get(
     "LLM_SYSTEM_PROMPT",
-    "You are a concise voice assistant. Reply in one or two short sentences "
-    "of plain prose — no markdown, lists, or emoji — suitable for text-to-speech.",
+    "You are a concise voice assistant. Always reply in English, in one or two "
+    "short sentences of plain prose — no markdown, lists, or emoji — suitable "
+    "for text-to-speech.",
 )
 LLM_TIMEOUT_S = float(os.environ.get("LLM_TIMEOUT_S", "30"))
 
@@ -151,7 +152,7 @@ def _transcribe(pcm: bytes) -> tuple[str, str]:
     model = _load_whisper()
     segments, info = model.transcribe(
         buf,
-        language=None,
+        language="en",
         vad_filter=False,
         beam_size=1,
         best_of=1,
