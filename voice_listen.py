@@ -100,7 +100,7 @@ _tts_streams: dict[str, asyncio.Queue[bytes | None]] = {}
 _local_ip: str = ""
 
 MAX_CAPTURE_SECONDS = 15.0
-SILENCE_MS = 500  # how much trailing silence ends the utterance
+SILENCE_MS = 1000  # how much trailing silence ends the utterance
 
 
 def _load_whisper():
