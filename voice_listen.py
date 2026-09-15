@@ -260,7 +260,7 @@ async def _force_stop_after(seconds: float) -> None:
     await on_stop(abort=False)
 
 
-async def on_audio(data: bytes) -> None:
+async def on_audio(data: bytes, data2: bytes | None = None) -> None:
     global _chunks, _speech_started
     _buffer.extend(data)
     _chunks += 1
