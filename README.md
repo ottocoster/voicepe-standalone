@@ -1,36 +1,38 @@
 # voicepe-standalone
 
-Turn a [Home Assistant Voice PE](https://www.home-assistant.io/voice-pe/) puck into a fully local
-voice assistant — **no Home Assistant server, no cloud**. One Python script connects directly
-to the device over the ESPHome native API, transcribes your speech, sends it to a local LLM,
-and streams the spoken reply back through the puck's speaker.
+Turn a [Home Assistant Voice PE](https://www.home-assistant.io/voice-pe/) puck into a
+[GPT-Live](https://developers.openai.com/api/docs/guides/live) voice assistant — **no Home
+Assistant server**. One Python script connects directly to the device over the ESPHome native
+API, forwards the microphone to GPT-Live, and streams the spoken reply back through the puck's
+speaker. Reasoning and web search are delegated to a backend model (GPT-5.6 Sol by default).
 
 ## Why
 
 The Voice PE is a great piece of hardware, but the stock setup pipes everything through Home
-Assistant (and often through cloud services for STT/TTS/LLM). This repo skips the middleman:
+Assistant and a chained STT → LLM → TTS pipeline. This repo skips the middleman and the chain:
 
-- **Local-only.** Whisper for STT, Piper for TTS, your own LLM endpoint (Ollama by default).
-  Audio never leaves your network.
-- **Low latency.** Sentence-chunked TTS streaming — the device starts speaking as soon as the
-  first sentence of the LLM reply is synthesized, while the rest is still being generated.
-- **Tiny.** A single ~500-line script with PEP 723 inline dependencies — `uv run` and you're
-  off; no virtualenv to manage.
+- **One model for the conversation.** GPT-Live listens, decides when you're done talking, and
+  speaks — no separate Whisper/Piper stages, no local VAD tuning.
+- **A real model behind it.** The backend is any Responses model; the default is GPT-5.6 Sol
+  with web search on, so "what's the weather" actually works.
+- **Low latency.** The mic stream goes straight to GPT-Live while you speak; the reply is
+  streamed to the puck as a chunked WAV, so playback starts on the first audible chunk.
+- **Tiny.** A single script with PEP 723 inline dependencies — `uv run` and you're off.
 - **Hackable.** Wake-word handling stays on the device; everything after that is plain Python
-  you can swap out (different LLM, different voice, route intents to your smart-home setup,
-  whatever).
+  (different voice, different backend model, extra tools, etc.).
 
 ## Pipeline
 
 ```
-Voice PE puck                  this script                       you
-─────────────                  ───────────                       ───
-wake word ────────────────►   capture start
-mic audio ────────────────►   silero-vad → end-of-utterance
-                               faster-whisper → text
-                               OpenAI-compatible chat (streaming)
-                               Piper TTS, sentence by sentence
-                              ◄──────────────── chunked WAV URL
+Voice PE puck                  this script                         OpenAI
+─────────────                  ───────────                         ──────
+wake word ────────────────►   open Live session ────────────────►  gpt-live-1
+mic audio (16 kHz PCM) ───►   forwarded as-is ──────────────────►    │ turn taking, speech
+                                                                      │ delegates reasoning to
+                                                                      ▼
+                                                                    gpt-5.6-sol (+ web search)
+                              audible reply audio ◄─────────────── output audio (16 kHz PCM)
+                              → stop mic, chunked WAV URL
 speaker  ◄────────────────    (device fetches & plays)
 ```
 
@@ -39,11 +41,8 @@ speaker  ◄────────────────    (device fetches 
 - A Home Assistant Voice PE on your LAN, with its **Noise PSK** (the base64 key shown in
   ESPHome / the device's API encryption settings).
 - [`uv`](https://docs.astral.sh/uv/) (`brew install uv` or see the uv docs).
-- An OpenAI-compatible chat endpoint. The default config points at a local
-  [Ollama](https://ollama.com) running `llama3.2`, but anything that speaks the OpenAI
-  `/v1/chat/completions` streaming protocol works.
-- macOS or Linux. CPU-only is fine; the defaults (Whisper `small` int8, Piper medium voice)
-  run comfortably on a laptop.
+- An OpenAI API key with access to `gpt-live-1` and the backend model.
+- macOS or Linux. Nothing runs locally except the script itself.
 
 ## Setup
 
@@ -51,24 +50,7 @@ speaker  ◄────────────────    (device fetches 
 git clone <this repo>
 cd voicepe-standalone
 cp .env.example .env
-$EDITOR .env       # set VOICE_HOST and VOICE_PSK
-```
-
-Download a Piper voice into `models/` (the script defaults to `en_US-lessac-medium`):
-
-```sh
-mkdir -p models && cd models
-curl -LO https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx
-curl -LO https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json
-```
-
-(Other voices: browse <https://huggingface.co/rhasspy/piper-voices> and point `PIPER_MODEL`
-at the `.onnx` file.)
-
-If you're using Ollama, pull the model once:
-
-```sh
-ollama pull llama3.2
+$EDITOR .env       # set VOICE_HOST, VOICE_PSK and OPENAI_API_KEY
 ```
 
 ## Run
@@ -77,9 +59,8 @@ ollama pull llama3.2
 uv run voice_listen.py
 ```
 
-First run downloads the Whisper and silero-vad models (~500 MB total, cached afterwards). When
-you see `👂 Listening.`, say the wake word (**"Okay Nabu"** by default — configured on the
-device, not in this script) followed by your command. Ctrl+C to exit.
+When you see `👂 Listening.`, say the wake word (**"Okay Nabu"** by default — configured on the
+device, not in this script) followed by your question. Ctrl+C to exit.
 
 ## Configuration
 
@@ -89,38 +70,63 @@ All knobs live in `.env` (see [`.env.example`](.env.example)). Shell env vars ov
 |---|---|---|
 | `VOICE_HOST` | — | Required. IP or hostname of the puck. |
 | `VOICE_PSK` | — | Required. Base64 Noise PSK from the device. |
-| `WHISPER_MODEL` | `small` | Any faster-whisper model name (`tiny`, `base`, `small`, `medium`, `large-v3`…). |
-| `PIPER_MODEL` | `models/en_US-lessac-medium.onnx` | Absolute path to a Piper `.onnx` voice. |
-| `TTS_PORT` | `8765` | Local port the script serves the chunked WAV from. |
-| `LLM_BASE_URL` | `http://localhost:11434/v1` | Any OpenAI-compatible endpoint. |
-| `LLM_MODEL` | `llama3.2` | Model name passed in the chat request. |
-| `LLM_API_KEY` | *(empty)* | Sent as `Authorization: Bearer …` if set. |
-| `LLM_SYSTEM_PROMPT` | concise-voice-assistant prompt | Steers the LLM toward TTS-friendly replies. |
-| `LLM_TIMEOUT_S` | `30` | Total HTTP timeout for the LLM call. |
+| `OPENAI_API_KEY` | — | Required. |
+| `LIVE_MODEL` | `gpt-live-1` | The voice model. |
+| `LIVE_VOICE` | `marin` | Any GPT-Live voice (`quartz`, `vesper`, `meridian`, …). |
+| `LIVE_INSTRUCTIONS` | half-duplex assistant prompt | Conversation style and when to delegate. |
+| `BACKEND_MODEL` | `gpt-5.6-sol` | Any Responses model. |
+| `BACKEND_REASONING_EFFORT` | `low` | `none`, `low`, `medium`, `high`, `xhigh` — higher is slower. |
+| `BACKEND_WEB_SEARCH` | `1` | Set `0` to remove the `web_search` tool. |
+| `BACKEND_INSTRUCTIONS` | concise-facts prompt | Backend prompt; keep task rules here. |
+| `CONTINUE_CONVERSATION` | `1` | Reopen the puck's mic after each reply, so you can follow up without the wake word. Set `0` to require the wake word every time. |
+| `TTS_PORT` | `8765` | Local port the script serves the reply WAV from. |
 
-The script also has two timing constants near the top of [`voice_listen.py`](voice_listen.py):
-`MAX_CAPTURE_SECONDS` (hard cap on a single utterance) and `SILENCE_MS` (trailing silence
-that ends capture).
+Timing constants near the top of [`voice_listen.py`](voice_listen.py): `NO_SPEECH_TIMEOUT_S`, `FOLLOWUP_TIMEOUT_S`,
+`REPLY_WAIT_S`, `RESPONSE_TIMEOUT_S`, `OUTPUT_IDLE_S`, `BACKEND_GRACE_S`, `MAX_TURN_S`, `HISTORY_TTL_S`.
 
 ## How it works
 
 1. Connects to the puck with `aioesphomeapi` and subscribes to its voice-assistant events.
    Wake-word detection runs on the device.
-2. On wake, the puck streams 16 kHz PCM. Each frame is fed to `silero-vad`; 1 s of trailing
-   silence (or a 15 s hard cap) ends capture.
-3. The buffered PCM goes to `faster-whisper` (in a thread-pool executor so the asyncio loop
-   stays responsive).
-4. The transcript is sent to the LLM with `stream=true`. As content deltas arrive, the script
-   accumulates until it sees sentence-ending punctuation, hands that sentence to Piper, and
-   pushes the synthesized PCM into a queue.
-5. A small aiohttp server serves the queue as a single chunked WAV. Its URL is handed to the
-   device via `VOICE_ASSISTANT_TTS_END` — the device fetches and starts playing while the
-   rest of the reply is still streaming in.
+2. On wake, a GPT-Live WebSocket session is started (`audio/pcm` at 16 kHz, which is exactly
+   what the puck streams, so no resampling). Mic audio is buffered until `session.started`
+   and then forwarded as `session.input_audio.append`.
+3. GPT-Live streams output audio continuously, silence included. The script gates on
+   loudness: the first audible chunk means the model is answering, so the puck's mic is
+   stopped (`STT_VAD_END`) and a chunked WAV URL is handed over (`TTS_END`). Leading silence
+   is dropped; after that the stream is continuous, pauses included, because the puck's
+   decoder stops on a stalled stream.
+4. When the model delegates (`session.delegation.created`), the backend's nested Responses
+   events are tracked so the turn is not ended while work is in flight, and the model gets a
+   grace period after completion to speak the result.
+5. Once the reply has been quiet for `OUTPUT_IDLE_S` with no backend work pending, the WAV
+   stream is closed, the puck gets `RUN_END`, and the session is closed gracefully
+   (`session.close` → `session.closed`, which carries the billed seconds). A turn with no
+   reply gets only `RUN_END` (no `STT_VAD_END`), which matters: the firmware ignores a
+   `RUN_END` that lands while it is still stopping the mic, and would stay stuck waiting.
+6. `INTENT_END` carries `continue_conversation=1`, so when playback finishes the puck reopens
+   its mic without a wake word and the script starts a new session for the follow-up. If you
+   say nothing for `FOLLOWUP_TIMEOUT_S`, or the model has nothing to say back within
+   `REPLY_WAIT_S` of you finishing (e.g. after "thanks"), the puck goes back to waiting for
+   the wake word.
+7. The user and assistant transcripts of recent turns (last 5 minutes) are passed as `input`
+   history to each new session, so follow-ups have context.
+
+## Cost
+
+GPT-Live is billed per second of session (about $0.05/min at the time of writing); a typical
+turn is 5–10 s. Backend tokens and web-search calls are billed separately at the backend
+model's rates. Sessions are opened per wake word, so nothing is billed while idle.
 
 ## Limitations
 
-- English only as configured (Whisper and the system prompt are pinned to English; change
-  `language="en"` in `_transcribe` and the prompt to switch).
+- **Half-duplex.** The Voice PE stops its mic while playing, so you can't interrupt the
+  assistant and it can't backchannel while you talk. Each reply ends the Live session; the
+  follow-up turn is a new session seeded with the recent transcript.
+- The Live session start adds roughly 1–2 s, but it overlaps with you speaking, so the reply
+  usually starts within about a second of you finishing.
+- English by default (set in `LIVE_INSTRUCTIONS`).
 - One device per script instance.
-- No intent handling — every utterance goes to the LLM verbatim. If you want it to actually
-  control lights/etc., wire that into the LLM's tool calling or pre-filter in `on_stop`.
+- No custom tools yet — add `function` entries to `delegation.responses.tools` in
+  `_session_config` and handle the nested `response.output_item.done` events to wire in your
+  smart-home setup.

@@ -2,37 +2,40 @@
 # requires-python = ">=3.11"
 # dependencies = [
 #   "aioesphomeapi>=24",
-#   "faster-whisper>=1.0",
-#   "silero-vad>=5",
-#   "piper-tts>=1.3",
+#   "openai[realtime]>=3.14",
 #   "aiohttp>=3.9",
-#   "numpy",
 # ]
 # ///
-"""Listen to voice commands from a Home Assistant Voice PE, transcribe locally, speak back.
+"""Turn a Home Assistant Voice PE into a GPT-Live voice assistant.
 
 Usage:
     uv run voice_listen.py
 
-Ctrl+C to exit. Speak the wake word ("Okay Nabu" by default), then a command.
-The device will echo the transcription back through its speaker.
+Ctrl+C to exit. Speak the wake word ("Okay Nabu" by default), then talk.
+
+Per wake word, one GPT-Live session is opened over WebSocket. The puck's 16 kHz
+microphone stream is forwarded straight to GPT-Live, which handles turn taking and
+speech, and delegates reasoning (and web search) to a Responses backend model
+(GPT-5.6 Sol by default). The spoken reply comes back as PCM and is streamed to
+the puck as a chunked WAV, so playback starts on the first audible chunk.
 """
 from __future__ import annotations
 
 import asyncio
-import json
+import base64
+import math
 import os
 import signal
 import socket
 import struct
+import time
 import uuid
-import wave
-from collections.abc import AsyncIterator
-from io import BytesIO
+from array import array
 from pathlib import Path
+from typing import Any
 
-import numpy as np
-from aiohttp import ClientSession, ClientTimeout, web
+from aiohttp import web
+from openai import AsyncOpenAI
 
 from aioesphomeapi import APIClient, VoiceAssistantEventType as E
 
@@ -50,7 +53,7 @@ def _load_dotenv(path: Path) -> None:
             continue
         key, _, value = line.partition("=")
         key = key.strip()
-        value = value.strip()
+        value = value.split("#", 1)[0].strip() if not value.strip().startswith(("'", '"')) else value.strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
             value = value[1:-1]
         os.environ.setdefault(key, value)
@@ -68,99 +71,101 @@ def _require(name: str) -> str:
 
 HOST = _require("VOICE_HOST")
 PSK = _require("VOICE_PSK")
-MODEL_SIZE = os.environ.get("WHISPER_MODEL", "small")
-PIPER_MODEL = os.environ.get(
-    "PIPER_MODEL",
-    str(Path(__file__).parent / "models" / "en_US-lessac-medium.onnx"),
-)
+_require("OPENAI_API_KEY")  # read by the openai SDK
 TTS_PORT = int(os.environ.get("TTS_PORT", "8765"))
 
-LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "http://localhost:11434/v1")
-LLM_MODEL = os.environ.get("LLM_MODEL", "llama3.2")
-LLM_API_KEY = os.environ.get("LLM_API_KEY", "")
-LLM_SYSTEM_PROMPT = os.environ.get(
-    "LLM_SYSTEM_PROMPT",
-    "You are a concise voice assistant. Always reply in English, in one or two "
-    "short sentences of plain prose — no markdown, lists, or emoji — suitable "
-    "for text-to-speech.",
+LIVE_MODEL = os.environ.get("LIVE_MODEL", "gpt-live-1")
+LIVE_VOICE = os.environ.get("LIVE_VOICE", "marin")
+LIVE_INSTRUCTIONS = os.environ.get(
+    "LIVE_INSTRUCTIONS",
+    "You are a voice assistant on a smart speaker. Speak English unless the user asks "
+    "to switch. Be clear, direct and brisk: one or two short sentences for routine "
+    "questions.\n\n"
+    "Backchannel policy: Do not use backchannels. Stay silent while the user is "
+    "speaking; the speaker cannot hear you until you give your full reply.\n\n"
+    "Interruption policy: The user cannot interrupt you. Finish your reply, then stop "
+    "and do not add anything.\n\n"
+    "Delegation policy:\n"
+    "Backend tools:\n"
+    "- Reasoning: answer questions that need careful thought or detailed knowledge.\n"
+    "- Web search: look up current information such as news, weather, prices and "
+    "facts that may have changed.\n\n"
+    "Delegate to the backend when:\n"
+    "- The request needs current information or careful reasoning.\n\n"
+    "Do not delegate to the backend when:\n"
+    "- You can answer from general knowledge or the conversation.\n"
+    "- You need a brief clarification to understand the request.\n\n"
+    "Delegate before giving an answer that depends on backend work. "
+    "Do not guess the result while waiting.",
 )
-LLM_TIMEOUT_S = float(os.environ.get("LLM_TIMEOUT_S", "30"))
 
-_buffer = bytearray()
-_chunks = 0
-_whisper = None
-_vad_iter = None
-_piper = None
-_speech_started = False
-_stopping = False
-_capture_deadline: asyncio.Task | None = None
+BACKEND_MODEL = os.environ.get("BACKEND_MODEL", "gpt-5.6-sol")
+BACKEND_REASONING_EFFORT = os.environ.get("BACKEND_REASONING_EFFORT", "low")
+BACKEND_WEB_SEARCH = os.environ.get("BACKEND_WEB_SEARCH", "1").lower() not in ("0", "false", "no", "")
+BACKEND_INSTRUCTIONS = os.environ.get(
+    "BACKEND_INSTRUCTIONS",
+    "You are the reasoning backend for a voice assistant in a live spoken "
+    "conversation. Transcripts may contain mistakes; use the latest context. "
+    "Return the relevant facts in one to three short plain-prose sentences suitable "
+    "for speech — no markdown, lists, URLs or emoji. Use confirmed values; do not "
+    "invent results.",
+)
+
+CONTINUE_CONVERSATION = os.environ.get("CONTINUE_CONVERSATION", "1").lower() not in ("0", "false", "no", "")
+
+SAMPLE_RATE = 16000  # the Voice PE streams 16 kHz mono PCM16; GPT-Live speaks the same
+SPEECH_RMS = 100            # output chunks quieter than this count as silence
+NO_SPEECH_TIMEOUT_S = 8.0   # wake word but nobody talks → give up
+FOLLOWUP_TIMEOUT_S = 5.0    # same, for the follow-up turn after a reply
+REPLY_WAIT_S = 4.0          # user stopped talking, no reply or backend work started → done
+RESPONSE_TIMEOUT_S = 15.0   # hard cap on waiting for a reply without backend work
+OUTPUT_IDLE_S = 1.2         # silence after the reply started, with no backend work → done
+BACKEND_GRACE_S = 4.0       # after backend work completes, give the model this long to speak
+MAX_TURN_S = 90.0           # hard cap on one wake-word turn
+CLOSE_TIMEOUT_S = 5.0       # how long to wait for session.closed
+HISTORY_TTL_S = 300.0       # seed the next session with exchanges younger than this
+HISTORY_MAX = 10            # ...and at most this many messages
+
 _client: APIClient | None = None
-_http: ClientSession | None = None
+_openai: AsyncOpenAI | None = None
 _tts_streams: dict[str, asyncio.Queue[bytes | None]] = {}
 _local_ip: str = ""
-
-MAX_CAPTURE_SECONDS = 15.0
-SILENCE_MS = 1000  # how much trailing silence ends the utterance
-
-
-def _load_whisper():
-    global _whisper
-    if _whisper is None:
-        from faster_whisper import WhisperModel
-        print(f"⏳ Loading faster-whisper model {MODEL_SIZE!r}…", flush=True)
-        _whisper = WhisperModel(MODEL_SIZE, device="cpu", compute_type="int8")
-        print("✅ Whisper ready.", flush=True)
-    return _whisper
+_turn: Turn | None = None
+_history: list[tuple[float, str, str]] = []  # (monotonic time, role, text)
 
 
-def _load_vad():
-    global _vad_iter
-    if _vad_iter is None:
-        from silero_vad import load_silero_vad, VADIterator
-        print("⏳ Loading silero-vad…", flush=True)
-        model = load_silero_vad(onnx=True)
-        _vad_iter = VADIterator(
-            model,
-            threshold=0.5,
-            sampling_rate=16000,
-            min_silence_duration_ms=SILENCE_MS,
-            speech_pad_ms=0,
-        )
-        print("✅ silero-vad ready.", flush=True)
-    return _vad_iter
+class Turn:
+    """State for one wake-word turn == one GPT-Live session."""
 
+    def __init__(self, conversation_id: str, followup: bool) -> None:
+        self.conversation_id = conversation_id
+        self.followup = followup
+        self.t0 = time.monotonic()
+        self.t_started: float | None = None
+        self.started = asyncio.Event()
+        self.finalized = asyncio.Event()
+        self.end_requested = asyncio.Event()
+        self.end_reason = ""
+        self.mic_open = True
+        self.mic_audio: asyncio.Queue[bytes | None] = asyncio.Queue()
+        self.user_text = ""
+        self.last_user_delta = 0.0     # when the last input transcript fragment arrived
+        self.assistant_text = ""
+        self.speaking = False          # assistant has produced audible output
+        self.last_delta = 0.0          # when the last output chunk arrived
+        self.silent_ms = 0.0           # trailing silence received since last audible chunk
+        self.output_bytes = 0
+        self.pending_delegations: set[str] = set()
+        self.quiet_after = 0.0         # do not treat silence as "done" before this
+        self.tts_key: str | None = None
+        self.tts_queue: asyncio.Queue[bytes | None] | None = None
+        self.device_done = False
+        self.task: asyncio.Task | None = None
 
-def _load_piper():
-    global _piper
-    if _piper is None:
-        from piper import PiperVoice
-        print(f"⏳ Loading Piper voice {PIPER_MODEL!r}…", flush=True)
-        _piper = PiperVoice.load(PIPER_MODEL)
-        print("✅ Piper ready.", flush=True)
-    return _piper
-
-
-def _transcribe(pcm: bytes) -> tuple[str, str]:
-    """Run Whisper synchronously, return (text, detected_language)."""
-    buf = BytesIO()
-    with wave.open(buf, "wb") as w:
-        w.setnchannels(1)
-        w.setsampwidth(2)
-        w.setframerate(16000)
-        w.writeframes(pcm)
-    buf.seek(0)
-    model = _load_whisper()
-    segments, info = model.transcribe(
-        buf,
-        language="en",
-        vad_filter=False,
-        beam_size=1,
-        best_of=1,
-        condition_on_previous_text=False,
-        without_timestamps=True,
-    )
-    text = " ".join(s.text for s in segments).strip()
-    return text, info.language
+    def request_end(self, reason: str) -> None:
+        if not self.end_requested.is_set():
+            self.end_reason = reason
+            self.end_requested.set()
 
 
 def _wav_stream_header(sample_rate: int, channels: int, sample_width: int) -> bytes:
@@ -180,13 +185,12 @@ def _wav_stream_header(sample_rate: int, channels: int, sample_width: int) -> by
     )
 
 
-def _extract_sentence(buf: str) -> tuple[str | None, str]:
-    """If `buf` contains a sentence-ending punctuation followed by whitespace,
-    return (sentence, rest). Otherwise (None, buf)."""
-    for i, c in enumerate(buf):
-        if c in ".!?" and i + 1 < len(buf) and buf[i + 1].isspace():
-            return buf[: i + 1].strip(), buf[i + 2 :]
-    return None, buf
+def _rms(pcm: bytes) -> float:
+    samples = array("h")
+    samples.frombytes(pcm[: len(pcm) - len(pcm) % 2])
+    if not samples:
+        return 0.0
+    return math.sqrt(sum(s * s for s in samples) / len(samples))
 
 
 def _local_ip_for(target: str) -> str:
@@ -229,227 +233,327 @@ async def _start_http_server() -> web.AppRunner:
     return runner
 
 
-async def on_start(conversation_id, flags, audio_settings, wake_word_phrase):
-    global _chunks, _capture_deadline, _speech_started, _stopping
-    print(
-        f"\n🎙️  Wake word detected: {wake_word_phrase!r}  "
-        f"(flags={flags:#06b}, audio_settings={audio_settings}, conv_id={conversation_id!r})",
-        flush=True,
-    )
-    _buffer.clear()
-    _chunks = 0
-    _speech_started = False
-    _stopping = False
-    _load_vad().reset_states()
-    if _capture_deadline is not None and not _capture_deadline.done():
-        _capture_deadline.cancel()
-    assert _client is not None
-    _client.send_voice_assistant_event(E.VOICE_ASSISTANT_RUN_START, None)
-    _client.send_voice_assistant_event(E.VOICE_ASSISTANT_STT_VAD_START, None)
-    _client.send_voice_assistant_event(E.VOICE_ASSISTANT_STT_START, None)
-    _capture_deadline = asyncio.create_task(_force_stop_after(MAX_CAPTURE_SECONDS))
-    return 0  # API audio — port is ignored
+def _recent_history() -> list[dict[str, Any]]:
+    cutoff = time.monotonic() - HISTORY_TTL_S
+    items = []
+    for _, role, text in [h for h in _history if h[0] >= cutoff][-HISTORY_MAX:]:
+        ctype = "input_text" if role == "user" else "output_text"
+        items.append({"type": "message", "role": role, "content": [{"type": ctype, "text": text}]})
+    return items
 
 
-async def _force_stop_after(seconds: float) -> None:
-    try:
-        await asyncio.sleep(seconds)
-    except asyncio.CancelledError:
-        return
-    print(f"⏱️  {seconds:.0f}s cap reached — forcing transcription", flush=True)
-    await on_stop(abort=False)
-
-
-async def on_audio(data: bytes, data2: bytes | None = None) -> None:
-    global _chunks, _speech_started
-    _buffer.extend(data)
-    _chunks += 1
-
-    # Feed each 512-sample frame to silero-vad.
-    samples = np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
-    for start in range(0, len(samples) - 511, 512):
-        frame = samples[start:start + 512]
-        event = _vad_iter(frame, return_seconds=True) if _vad_iter else None
-        if not event:
-            continue
-        if "start" in event and not _speech_started:
-            print(f"🗣️  speech start @ {event['start']:.2f}s", flush=True)
-            _speech_started = True
-        if "end" in event:
-            print(f"🔇 speech end @ {event['end']:.2f}s — stopping capture", flush=True)
-            await on_stop(abort=False)
-            return
-
-
-async def _chat_stream(text: str) -> AsyncIterator[str]:
-    """Stream content deltas from an OpenAI-compatible chat endpoint."""
-    assert _http is not None
-    headers = {"Content-Type": "application/json"}
-    if LLM_API_KEY:
-        headers["Authorization"] = f"Bearer {LLM_API_KEY}"
-    payload = {
-        "model": LLM_MODEL,
-        "messages": [
-            {"role": "system", "content": LLM_SYSTEM_PROMPT},
-            {"role": "user", "content": text},
-        ],
-        "stream": True,
+def _session_config() -> dict[str, Any]:
+    responses: dict[str, Any] = {
+        "model": BACKEND_MODEL,
+        "instructions": BACKEND_INSTRUCTIONS,
+        "reasoning": {"effort": BACKEND_REASONING_EFFORT},
+        "tool_choice": "auto",
     }
-    url = f"{LLM_BASE_URL.rstrip('/')}/chat/completions"
-    async with _http.post(url, json=payload, headers=headers) as resp:
-        resp.raise_for_status()
-        async for raw in resp.content:
-            line = raw.strip()
-            if not line or not line.startswith(b"data:"):
-                continue
-            data = line[5:].strip()
-            if data == b"[DONE]":
-                return
-            try:
-                obj = json.loads(data)
-            except json.JSONDecodeError:
-                continue
-            choices = obj.get("choices") or []
-            if not choices:
-                continue
-            delta = (choices[0].get("delta") or {}).get("content")
-            if delta:
-                yield delta
+    if BACKEND_WEB_SEARCH:
+        responses["tools"] = [{"type": "web_search"}]
+    cfg: dict[str, Any] = {
+        "model": LIVE_MODEL,
+        "instructions": LIVE_INSTRUCTIONS,
+        "audio": {
+            "format": {"type": "audio/pcm", "rate": SAMPLE_RATE},
+            "output": {"voice": LIVE_VOICE},
+        },
+        "delegation": {"type": "responses", "responses": responses},
+    }
+    history = _recent_history()
+    if history:
+        cfg["input"] = history
+    return cfg
 
 
-async def _speak_stream(tokens: AsyncIterator[str]) -> str:
-    """Consume `tokens`, synthesize per sentence, stream a chunked WAV to the device.
+# ---------------------------------------------------------------- device side
 
-    Sends TTS_START/TTS_END as soon as the first sentence is synthesized, so the
-    device starts fetching (and playing) while the rest of the reply is still being
-    generated. Returns the full reply text collected so far (for logging)."""
+
+def _send(event: E, data: dict[str, str] | None = None) -> None:
     assert _client is not None
-    voice = _load_piper()
-    loop = asyncio.get_running_loop()
+    _client.send_voice_assistant_event(event, data)
 
+
+def _stop_mic(turn: Turn) -> None:
+    """Tell the puck the user is done talking; it stops streaming the mic."""
+    if not turn.mic_open:
+        return
+    turn.mic_open = False
+    turn.mic_audio.put_nowait(None)
+    _send(E.VOICE_ASSISTANT_STT_VAD_END)
+    _send(E.VOICE_ASSISTANT_STT_END, {"text": turn.user_text.strip()})
+    _send(E.VOICE_ASSISTANT_INTENT_START)
+    # continue_conversation=1 makes the puck reopen its mic (no wake word) once
+    # playback finishes. Only when there is a reply to play, or it would loop.
+    cont = CONTINUE_CONVERSATION and turn.speaking
+    _send(E.VOICE_ASSISTANT_INTENT_END, {
+        "conversation_id": turn.conversation_id,
+        "continue_conversation": "1" if cont else "0",
+    })
+
+
+def _start_playback(turn: Turn) -> None:
+    """Open the chunked WAV stream and hand its URL to the puck."""
     key = uuid.uuid4().hex
     queue: asyncio.Queue[bytes | None] = asyncio.Queue()
     _tts_streams[key] = queue
+    queue.put_nowait(_wav_stream_header(SAMPLE_RATE, 1, 2))
+    turn.tts_key, turn.tts_queue = key, queue
     url = f"http://{_local_ip}:{TTS_PORT}/tts/{key}.wav"
-
-    parts: list[str] = []
-    buffer = ""
-    header_sent = False
-    started = False
-
-    def _synth(sentence: str) -> list:
-        return list(voice.synthesize(sentence))
-
-    async def _push(sentence: str) -> None:
-        nonlocal header_sent, started
-        chunks = await loop.run_in_executor(None, _synth, sentence)
-        if not chunks:
-            return
-        if not header_sent:
-            first = chunks[0]
-            await queue.put(
-                _wav_stream_header(first.sample_rate, first.sample_channels, first.sample_width)
-            )
-            header_sent = True
-        pcm = b"".join(c.audio_int16_bytes for c in chunks)
-        if pcm:
-            await queue.put(pcm)
-        if not started:
-            started = True
-            _client.send_voice_assistant_event(E.VOICE_ASSISTANT_TTS_START, {"text": sentence})
-            _client.send_voice_assistant_event(E.VOICE_ASSISTANT_TTS_END, {"url": url})
-            print(f"🔊 Streaming TTS via {url}", flush=True)
-
-    try:
-        try:
-            async for delta in tokens:
-                buffer += delta
-                parts.append(delta)
-                while True:
-                    sentence, remainder = _extract_sentence(buffer)
-                    if sentence is None:
-                        break
-                    buffer = remainder
-                    if sentence:
-                        await _push(sentence)
-            tail = buffer.strip()
-            if tail:
-                await _push(tail)
-        except Exception:
-            if not started:
-                raise
-            print("⚠️  LLM stream failed mid-playback; truncating reply.", flush=True)
-    finally:
-        if started:
-            await queue.put(None)
-        else:
-            _tts_streams.pop(key, None)
-
-    return "".join(parts).strip()
+    _send(E.VOICE_ASSISTANT_TTS_START, {"text": ""})
+    _send(E.VOICE_ASSISTANT_TTS_END, {"url": url})
+    print(f"🔊 Streaming reply via {url} (+{time.monotonic() - turn.t0:.2f}s)", flush=True)
 
 
-async def _speak(text: str) -> None:
-    """One-shot speak — wraps `text` as a single-token stream."""
-    async def _once() -> AsyncIterator[str]:
-        yield text
-    await _speak_stream(_once())
+def _finish_device_turn(turn: Turn) -> None:
+    """Close the reply stream and put the puck back to idle. Idempotent."""
+    if turn.device_done:
+        return
+    turn.device_done = True
+    if not turn.speaking:
+        # No reply: do NOT send STT_VAD_END here. It puts the puck into a transient
+        # stop-microphone state in which the RUN_END right behind it is ignored,
+        # leaving the device stuck in AWAITING_RESPONSE. RUN_END alone, sent while
+        # the mic is streaming, makes the firmware stop the mic and go idle.
+        turn.mic_open = False
+        turn.mic_audio.put_nowait(None)
+    if turn.tts_queue is not None:
+        turn.tts_queue.put_nowait(None)
+        turn.tts_queue = None
+    elif turn.tts_key is not None:
+        _tts_streams.pop(turn.tts_key, None)
+    if _turn is turn:
+        _send(E.VOICE_ASSISTANT_RUN_END)
+
+
+async def on_start(conversation_id, flags, audio_settings, wake_word_phrase):
+    global _turn
+    # The puck restarts the pipeline with the conversation_id we gave it; some
+    # firmware still sets the wake-word flag on that restart, so key on the id.
+    followup = bool(conversation_id) and _turn is not None and conversation_id == _turn.conversation_id
+    if followup:
+        print(f"\n🔁 Follow-up: puck is listening again (conv_id={conversation_id!r})", flush=True)
+    else:
+        print(
+            f"\n🎙️  Wake word detected: {wake_word_phrase!r}  "
+            f"(flags={flags:#06b}, audio_settings={audio_settings}, conv_id={conversation_id!r})",
+            flush=True,
+        )
+    if _turn is not None:
+        _turn.request_end("new turn")
+    _send(E.VOICE_ASSISTANT_RUN_START)
+    _send(E.VOICE_ASSISTANT_STT_VAD_START)
+    _send(E.VOICE_ASSISTANT_STT_START)
+    turn = Turn(conversation_id or uuid.uuid4().hex, followup)
+    _turn = turn
+    turn.task = asyncio.create_task(_run_turn(turn))
+    return 0  # API audio — port is ignored
+
+
+async def on_audio(data: bytes, data2: bytes | None = None) -> None:
+    turn = _turn
+    if turn is None or not turn.mic_open:
+        return
+    turn.mic_audio.put_nowait(data)
+
+
+async def on_announcement_finished(msg) -> None:
+    print(f"🔈 Puck finished playing (success={getattr(msg, 'success', '?')})", flush=True)
 
 
 async def on_stop(abort: bool) -> None:
-    global _capture_deadline, _stopping
-    if _stopping:
+    turn = _turn
+    if turn is None:
         return
-    _stopping = True
-    if _capture_deadline is not None and not _capture_deadline.done():
-        _capture_deadline.cancel()
-        _capture_deadline = None
-    size = len(_buffer)
-    print(f"🛑 Capture ended (abort={abort}, {size} bytes ≈ {size / 32000:.2f}s, chunks={_chunks})", flush=True)
-    assert _client is not None
-    # Tell the device VAD end → it stops streaming audio.
-    _client.send_voice_assistant_event(E.VOICE_ASSISTANT_STT_VAD_END, None)
-    if abort or size < 3200:  # less than 0.1s — ignore
-        _client.send_voice_assistant_event(E.VOICE_ASSISTANT_RUN_END, None)
-        _buffer.clear()
+    if abort:
+        print("🛑 Device aborted the turn", flush=True)
+        turn.request_end("device abort")
+    elif turn.mic_open:
+        # Device closed its mic on its own (button, timeout): stop feeding audio,
+        # keep the session so the reply still gets spoken.
+        _stop_mic(turn)
+
+
+# ------------------------------------------------------------- GPT-Live side
+
+
+async def _pump_mic(turn: Turn, conn) -> None:
+    """Forward puck audio to GPT-Live, in order, once the session is up.
+
+    After the puck's mic is stopped, keep feeding real-time silence: the Live
+    session clock follows input audio, and output stalls without it."""
+    await turn.started.wait()
+    while True:
+        chunk = await turn.mic_audio.get()
+        if chunk is None:
+            break
+        # Coalesce whatever else is queued to keep message count down.
+        parts = [chunk]
+        while not turn.mic_audio.empty() and sum(map(len, parts)) < 16000:
+            nxt = turn.mic_audio.get_nowait()
+            if nxt is None:
+                turn.mic_audio.put_nowait(None)
+                break
+            parts.append(nxt)
+        pcm = b"".join(parts)
+        pcm = pcm[: len(pcm) - len(pcm) % 2]
+        if pcm:
+            await conn.session.input_audio.append(audio=base64.b64encode(pcm).decode("ascii"))
+    silence = base64.b64encode(bytes(SAMPLE_RATE * 2 // 10)).decode("ascii")  # 100 ms
+    while not turn.end_requested.is_set():
+        await asyncio.sleep(0.1)
+        await conn.session.input_audio.append(audio=silence)
+
+
+async def _watchdog(turn: Turn) -> None:
+    while not turn.end_requested.is_set():
+        await asyncio.sleep(0.1)
+        now = time.monotonic()
+        if now - turn.t0 > MAX_TURN_S:
+            turn.request_end(f"{MAX_TURN_S:.0f}s cap")
+        elif turn.t_started is None:
+            continue
+        elif turn.speaking:
+            quiet = turn.silent_ms >= OUTPUT_IDLE_S * 1000 or now - turn.last_delta > OUTPUT_IDLE_S
+            if quiet and not turn.pending_delegations and now >= turn.quiet_after:
+                turn.request_end("reply finished")
+        elif not turn.user_text.strip():
+            if now - turn.t_started > (FOLLOWUP_TIMEOUT_S if turn.followup else NO_SPEECH_TIMEOUT_S):
+                turn.request_end("no speech")
+        elif not turn.pending_delegations and (
+            now - turn.last_user_delta > REPLY_WAIT_S or now - turn.t_started > RESPONSE_TIMEOUT_S
+        ):
+            turn.request_end("no reply")
+
+
+def _on_output_audio(turn: Turn, pcm: bytes) -> None:
+    """GPT-Live streams audio continuously, silence included. Gate on loudness.
+
+    Before the first audible chunk nothing is forwarded (no leading silence).
+    After it, everything is forwarded in real time, pauses included: the puck's
+    decoder gives up on a stream that stalls, so the WAV must never go quiet."""
+    turn.last_delta = time.monotonic()
+    if not pcm:
         return
-    pcm = bytes(_buffer)
-    _buffer.clear()
-    loop = asyncio.get_running_loop()
-    text, language = await loop.run_in_executor(None, _transcribe, pcm)
-    print(f"📝 [{language}] {text!r}", flush=True)
-    _client.send_voice_assistant_event(E.VOICE_ASSISTANT_STT_END, {"text": text})
-    _client.send_voice_assistant_event(E.VOICE_ASSISTANT_INTENT_START, None)
-    _client.send_voice_assistant_event(E.VOICE_ASSISTANT_INTENT_END, None)
-    if text:
-        try:
-            reply = await _speak_stream(_chat_stream(text))
-        except Exception as exc:
-            print(f"⚠️  LLM/TTS failed: {exc!r}", flush=True)
-            try:
-                await _speak("Sorry, I couldn't reach the language model.")
-            except Exception as exc2:
-                print(f"⚠️  TTS fallback also failed: {exc2!r}", flush=True)
-        else:
-            if reply:
-                print(f"💬 {reply!r}", flush=True)
+    loud = _rms(pcm) >= SPEECH_RMS
+    if not turn.speaking:
+        if not loud:
+            return
+        turn.speaking = True
+        _stop_mic(turn)
+        _start_playback(turn)
+    turn.silent_ms = 0.0 if loud else turn.silent_ms + len(pcm) / (SAMPLE_RATE * 2) * 1000
+    if turn.tts_queue is not None:
+        turn.tts_queue.put_nowait(pcm)
+        turn.output_bytes += len(pcm)
+
+
+def _handle_event(turn: Turn, event: Any) -> None:
+    etype = getattr(event, "type", None)
+    if etype == "session.started":
+        turn.t_started = time.monotonic()
+        turn.started.set()
+        sid = getattr(getattr(event, "session", None), "id", "?")
+        print(f"🟢 Live session {sid} ready (+{turn.t_started - turn.t0:.2f}s)", flush=True)
+    elif etype == "session.output_audio.delta":
+        _on_output_audio(turn, base64.b64decode(event.delta))
+    elif etype == "session.input_transcript.delta":
+        if not turn.user_text:
+            print(f"🗣️  speech detected (+{time.monotonic() - turn.t0:.2f}s)", flush=True)
+        turn.user_text += event.delta
+        turn.last_user_delta = time.monotonic()
+    elif etype == "session.output_transcript.delta":
+        turn.assistant_text += event.delta
+    elif etype == "session.delegation.created":
+        d = event.delegation
+        turn.pending_delegations.add(d.id)
+        print(f"🧠 Delegated to {BACKEND_MODEL} ({d.target}, +{time.monotonic() - turn.t0:.2f}s)", flush=True)
+    elif etype == "response.event":
+        nested = event.event or {}
+        ntype = nested.get("type")
+        if ntype in ("response.completed", "response.failed", "response.incomplete"):
+            turn.pending_delegations.discard(event.delegation_id or "")
+            turn.quiet_after = time.monotonic() + BACKEND_GRACE_S
+            usage = (nested.get("response") or {}).get("usage") or {}
+            print(
+                f"🧠 Backend {ntype.split('.')[-1]} (+{time.monotonic() - turn.t0:.2f}s)"
+                + (f" in={usage.get('input_tokens')} out={usage.get('output_tokens')}" if usage else ""),
+                flush=True,
+            )
+            if ntype == "response.failed":
+                print(f"⚠️  Backend error: {(nested.get('response') or {}).get('error')}", flush=True)
+    elif etype == "error":
+        err = event.error
+        print(f"⚠️  Live error: {getattr(err, 'code', None)} {getattr(err, 'message', err)}", flush=True)
+    elif etype == "session.closed":
+        secs = getattr(getattr(event, "usage", None), "seconds", None)
+        print(f"🔴 Live session closed ({event.reason}, {secs}s billed, +{time.monotonic() - turn.t0:.2f}s)", flush=True)
+        turn.finalized.set()
+    elif etype == "info":
+        print(f"ℹ️  {event.code}: {event.message}", flush=True)
+
+
+async def _run_turn(turn: Turn) -> None:
+    assert _openai is not None
+    pump = watchdog = None
+    try:
+        async with _openai.live.connect() as conn:
+            await conn.session.start(session=_session_config(), event_id="start")
+            pump = asyncio.create_task(_pump_mic(turn, conn))
+            watchdog = asyncio.create_task(_watchdog(turn))
+
+            async def _receive() -> None:
+                async for event in conn:
+                    _handle_event(turn, event)
+                    if turn.finalized.is_set():
+                        return
+
+            receiver = asyncio.create_task(_receive())
+            ender = asyncio.create_task(turn.end_requested.wait())
+            done, _ = await asyncio.wait([receiver, ender], return_when=asyncio.FIRST_COMPLETED)
+            ender.cancel()
+            if receiver in done:
+                receiver.result()  # surface connection errors
+                if not turn.finalized.is_set():
+                    turn.request_end("connection closed")
             else:
+                print(f"🛑 Ending turn: {turn.end_reason} (+{time.monotonic() - turn.t0:.2f}s)", flush=True)
+                _finish_device_turn(turn)  # release the puck before finalizing the session
+                await conn.session.close(event_id="close")
                 try:
-                    await _speak("Sorry, I got an empty reply.")
-                except Exception as exc:
-                    print(f"⚠️  TTS failed: {exc!r}", flush=True)
-    else:
-        try:
-            await _speak("I didn't catch that.")
-        except Exception as exc:
-            print(f"⚠️  TTS failed: {exc!r}", flush=True)
-    _client.send_voice_assistant_event(E.VOICE_ASSISTANT_RUN_END, None)
+                    await asyncio.wait_for(receiver, CLOSE_TIMEOUT_S)
+                except TimeoutError:
+                    print("⚠️  No session.closed within timeout; dropping connection", flush=True)
+                    receiver.cancel()
+    except Exception as exc:
+        print(f"⚠️  Turn failed: {exc!r}", flush=True)
+    finally:
+        for t in (pump, watchdog):
+            if t is not None:
+                t.cancel()
+        turn.finalized.set()
+        _finish_device_turn(turn)
+        user, assistant = turn.user_text.strip(), turn.assistant_text.strip()
+        now = time.monotonic()
+        if user:
+            print(f"📝 You: {user!r}", flush=True)
+            _history.append((now, "user", user))
+        if assistant:
+            print(f"💬 Assistant: {assistant!r}", flush=True)
+            _history.append((now, "assistant", assistant))
+        del _history[:-HISTORY_MAX]
+        print(
+            f"✅ Turn done in {now - turn.t0:.1f}s "
+            f"({turn.output_bytes / (SAMPLE_RATE * 2):.1f}s of speech)",
+            flush=True,
+        )
 
 
 async def main() -> None:
-    global _client, _http, _local_ip
+    global _client, _openai, _local_ip
     _local_ip = _local_ip_for(HOST)
     runner = await _start_http_server()
-    _http = ClientSession(timeout=ClientTimeout(total=LLM_TIMEOUT_S))
+    _openai = AsyncOpenAI()
 
     _client = APIClient(HOST, 6053, "", noise_psk=PSK)
     client = _client
@@ -457,16 +561,22 @@ async def main() -> None:
     info = await client.device_info()
     print(f"✅ Connected: {info.name} (ESPHome {info.esphome_version}, mac {info.mac_address})", flush=True)
 
-    _load_whisper()
-    _load_vad()
-    _load_piper()
+    # If a previous run died mid-turn the puck may be stuck waiting; RUN_END is a
+    # no-op when it is idle and resets it otherwise.
+    _send(E.VOICE_ASSISTANT_RUN_END)
 
     unsub = client.subscribe_voice_assistant(
         handle_start=on_start,
         handle_stop=on_stop,
         handle_audio=on_audio,
+        handle_announcement_finished=on_announcement_finished,
     )
-    print("👂 Listening. Say the wake word, then a command. Ctrl+C to exit.", flush=True)
+    print(
+        f"👂 Listening. {LIVE_MODEL} (voice {LIVE_VOICE}) → {BACKEND_MODEL} "
+        f"(reasoning {BACKEND_REASONING_EFFORT}, web search {'on' if BACKEND_WEB_SEARCH else 'off'}, "
+        f"follow-up {'on' if CONTINUE_CONVERSATION else 'off'}). Say the wake word, then talk. Ctrl+C to exit.",
+        flush=True,
+    )
 
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -475,9 +585,12 @@ async def main() -> None:
     try:
         await stop_event.wait()
     finally:
+        if _turn is not None and _turn.task is not None and not _turn.task.done():
+            _turn.request_end("shutdown")
+            await _turn.task
         unsub()
         await client.disconnect()
-        await _http.close()
+        await _openai.close()
         await runner.cleanup()
         print("\n👋 Disconnected", flush=True)
 
