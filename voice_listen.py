@@ -18,6 +18,9 @@ microphone stream is forwarded straight to GPT-Live, which handles turn taking a
 speech, and delegates reasoning (and web search) to a Responses backend model
 (GPT-5.6 Sol by default). The spoken reply comes back as PCM and is streamed to
 the puck as a chunked WAV, so playback starts on the first audible chunk.
+
+By default the conversation is full duplex: the puck's mic keeps streaming while
+the reply plays, so you can interrupt. DUPLEX=0 restores half duplex.
 """
 from __future__ import annotations
 
@@ -37,7 +40,7 @@ from typing import Any
 from aiohttp import web
 from openai import AsyncOpenAI
 
-from aioesphomeapi import APIClient, VoiceAssistantEventType as E
+from aioesphomeapi import APIClient, MediaPlayerCommand, MediaPlayerInfo, VoiceAssistantEventType as E
 
 
 def _load_dotenv(path: Path) -> None:
@@ -69,23 +72,43 @@ def _require(name: str) -> str:
     return value
 
 
+def _flag(name: str, default: str) -> bool:
+    return os.environ.get(name, default).lower() not in ("0", "false", "no", "")
+
+
 HOST = _require("VOICE_HOST")
 PSK = _require("VOICE_PSK")
 _require("OPENAI_API_KEY")  # read by the openai SDK
 TTS_PORT = int(os.environ.get("TTS_PORT", "8765"))
 
+# Full duplex: one Live session per wake word, the puck's mic stays open while the
+# reply plays, so you can interrupt. Relies on the puck's echo cancellation.
+DUPLEX = _flag("DUPLEX", "1")
+
 LIVE_MODEL = os.environ.get("LIVE_MODEL", "gpt-live-1")
 LIVE_VOICE = os.environ.get("LIVE_VOICE", "marin")
+_TURN_POLICY_DUPLEX = (
+    "Backchannel policy: Use backchannels sparingly. Stay quiet while the user is "
+    "speaking unless a brief acknowledgment helps.\n\n"
+    "Interruption policy: Stop speaking when the user interrupts. Listen to what they "
+    "say.\n\n"
+    "Ending policy: When the user is done, for example after thanks or goodbye, reply "
+    "in a few words and then stay silent. The speaker hangs up after a few seconds of "
+    "silence.\n\n"
+)
+_TURN_POLICY_HALF = (
+    "Backchannel policy: Do not use backchannels. Stay silent while the user is "
+    "speaking; the speaker cannot hear you until you give your full reply.\n\n"
+    "Interruption policy: The user cannot interrupt you. Finish your reply, then stop "
+    "and do not add anything.\n\n"
+)
 LIVE_INSTRUCTIONS = os.environ.get(
     "LIVE_INSTRUCTIONS",
     "You are a voice assistant on a smart speaker. Speak English unless the user asks "
     "to switch. Be clear, direct and brisk: one or two short sentences for routine "
     "questions.\n\n"
-    "Backchannel policy: Do not use backchannels. Stay silent while the user is "
-    "speaking; the speaker cannot hear you until you give your full reply.\n\n"
-    "Interruption policy: The user cannot interrupt you. Finish your reply, then stop "
-    "and do not add anything.\n\n"
-    "Delegation policy:\n"
+    + (_TURN_POLICY_DUPLEX if DUPLEX else _TURN_POLICY_HALF)
+    + "Delegation policy:\n"
     "Backend tools:\n"
     "- Reasoning: answer questions that need careful thought or detailed knowledge.\n"
     "- Web search: look up current information such as news, weather, prices and "
@@ -101,7 +124,7 @@ LIVE_INSTRUCTIONS = os.environ.get(
 
 BACKEND_MODEL = os.environ.get("BACKEND_MODEL", "gpt-5.6-sol")
 BACKEND_REASONING_EFFORT = os.environ.get("BACKEND_REASONING_EFFORT", "low")
-BACKEND_WEB_SEARCH = os.environ.get("BACKEND_WEB_SEARCH", "1").lower() not in ("0", "false", "no", "")
+BACKEND_WEB_SEARCH = _flag("BACKEND_WEB_SEARCH", "1")
 BACKEND_INSTRUCTIONS = os.environ.get(
     "BACKEND_INSTRUCTIONS",
     "You are the reasoning backend for a voice assistant in a live spoken "
@@ -111,7 +134,7 @@ BACKEND_INSTRUCTIONS = os.environ.get(
     "invent results.",
 )
 
-CONTINUE_CONVERSATION = os.environ.get("CONTINUE_CONVERSATION", "1").lower() not in ("0", "false", "no", "")
+CONTINUE_CONVERSATION = _flag("CONTINUE_CONVERSATION", "1")  # half-duplex only
 
 SAMPLE_RATE = 16000  # the Voice PE streams 16 kHz mono PCM16; GPT-Live speaks the same
 SPEECH_RMS = 100            # output chunks quieter than this count as silence
@@ -122,6 +145,8 @@ RESPONSE_TIMEOUT_S = 15.0   # hard cap on waiting for a reply without backend wo
 OUTPUT_IDLE_S = 1.2         # silence after the reply started, with no backend work → done
 BACKEND_GRACE_S = 4.0       # after backend work completes, give the model this long to speak
 MAX_TURN_S = 90.0           # hard cap on one wake-word turn
+CONVERSATION_IDLE_S = 8.0   # duplex: nobody has spoken for this long, no backend work → hang up
+MAX_CONVERSATION_S = 300.0  # duplex: hard cap on one wake-word conversation
 CLOSE_TIMEOUT_S = 5.0       # how long to wait for session.closed
 HISTORY_TTL_S = 300.0       # seed the next session with exchanges younger than this
 HISTORY_MAX = 10            # ...and at most this many messages
@@ -130,12 +155,14 @@ _client: APIClient | None = None
 _openai: AsyncOpenAI | None = None
 _tts_streams: dict[str, asyncio.Queue[bytes | None]] = {}
 _local_ip: str = ""
+_media_player_key: int | None = None
 _turn: Turn | None = None
 _history: list[tuple[float, str, str]] = []  # (monotonic time, role, text)
 
 
 class Turn:
-    """State for one wake-word turn == one GPT-Live session."""
+    """State for one GPT-Live session: a single exchange in half-duplex mode, the
+    whole wake-word conversation in duplex mode."""
 
     def __init__(self, conversation_id: str, followup: bool) -> None:
         self.conversation_id = conversation_id
@@ -151,8 +178,10 @@ class Turn:
         self.user_text = ""
         self.last_user_delta = 0.0     # when the last input transcript fragment arrived
         self.assistant_text = ""
+        self.transcript: list[list[str]] = []  # [role, text] segments, in speaking order
         self.speaking = False          # assistant has produced audible output
         self.last_delta = 0.0          # when the last output chunk arrived
+        self.last_activity = 0.0       # last user speech, audible reply or backend event
         self.silent_ms = 0.0           # trailing silence received since last audible chunk
         self.output_bytes = 0
         self.pending_delegations: set[str] = set()
@@ -300,8 +329,15 @@ def _start_playback(turn: Turn) -> None:
     queue.put_nowait(_wav_stream_header(SAMPLE_RATE, 1, 2))
     turn.tts_key, turn.tts_queue = key, queue
     url = f"http://{_local_ip}:{TTS_PORT}/tts/{key}.wav"
-    _send(E.VOICE_ASSISTANT_TTS_START, {"text": ""})
-    _send(E.VOICE_ASSISTANT_TTS_END, {"url": url})
+    if DUPLEX:
+        # TTS_END would move the voice assistant out of its streaming-microphone
+        # state. Playing the stream on the media player directly, as the same kind
+        # of announcement, leaves the mic streaming underneath it.
+        assert _client is not None and _media_player_key is not None
+        _client.media_player_command(_media_player_key, media_url=url, announcement=True)
+    else:
+        _send(E.VOICE_ASSISTANT_TTS_START, {"text": ""})
+        _send(E.VOICE_ASSISTANT_TTS_END, {"url": url})
     print(f"🔊 Streaming reply via {url} (+{time.monotonic() - turn.t0:.2f}s)", flush=True)
 
 
@@ -310,13 +346,18 @@ def _finish_device_turn(turn: Turn) -> None:
     if turn.device_done:
         return
     turn.device_done = True
-    if not turn.speaking:
-        # No reply: do NOT send STT_VAD_END here. It puts the puck into a transient
-        # stop-microphone state in which the RUN_END right behind it is ignored,
-        # leaving the device stuck in AWAITING_RESPONSE. RUN_END alone, sent while
-        # the mic is streaming, makes the firmware stop the mic and go idle.
+    if DUPLEX or not turn.speaking:
+        # Mic still streaming. Do NOT send STT_VAD_END here: it puts the puck into a
+        # transient stop-microphone state in which the RUN_END right behind it is
+        # ignored, leaving the device stuck in AWAITING_RESPONSE. RUN_END alone,
+        # sent while the mic is streaming, makes the firmware stop the mic and go idle.
         turn.mic_open = False
         turn.mic_audio.put_nowait(None)
+    if DUPLEX and turn.speaking:
+        # Cut off whatever is still buffered (e.g. the user said the wake word or
+        # pressed the button mid-reply); RUN_END does not stop an announcement.
+        assert _client is not None and _media_player_key is not None
+        _client.media_player_command(_media_player_key, command=MediaPlayerCommand.STOP, announcement=True)
     if turn.tts_queue is not None:
         turn.tts_queue.put_nowait(None)
         turn.tts_queue = None
@@ -363,11 +404,13 @@ async def on_announcement_finished(msg) -> None:
 
 async def on_stop(abort: bool) -> None:
     turn = _turn
-    if turn is None:
+    if turn is None or turn.end_requested.is_set():
         return
-    if abort:
-        print("🛑 Device aborted the turn", flush=True)
-        turn.request_end("device abort")
+    if abort or DUPLEX:
+        # In duplex mode the mic only stops when the user ends the conversation on
+        # the device (wake word, button); nothing is left to listen for.
+        print("🛑 Device stopped the conversation" if DUPLEX else "🛑 Device aborted the turn", flush=True)
+        turn.request_end("device stop" if DUPLEX else "device abort")
     elif turn.mic_open:
         # Device closed its mic on its own (button, timeout): stop feeding audio,
         # keep the session so the reply still gets spoken.
@@ -406,13 +449,22 @@ async def _pump_mic(turn: Turn, conn) -> None:
 
 
 async def _watchdog(turn: Turn) -> None:
+    cap = MAX_CONVERSATION_S if DUPLEX else MAX_TURN_S
     while not turn.end_requested.is_set():
         await asyncio.sleep(0.1)
         now = time.monotonic()
-        if now - turn.t0 > MAX_TURN_S:
-            turn.request_end(f"{MAX_TURN_S:.0f}s cap")
+        if now - turn.t0 > cap:
+            turn.request_end(f"{cap:.0f}s cap")
         elif turn.t_started is None:
             continue
+        elif DUPLEX:
+            # One session for the whole conversation: hang up once both sides have
+            # been quiet for a while and no backend work is in flight.
+            if turn.pending_delegations or now < turn.quiet_after:
+                continue
+            spoke = bool(turn.user_text.strip())
+            if now - turn.last_activity > (CONVERSATION_IDLE_S if spoke else NO_SPEECH_TIMEOUT_S):
+                turn.request_end("conversation idle" if spoke else "no speech")
         elif turn.speaking:
             quiet = turn.silent_ms >= OUTPUT_IDLE_S * 1000 or now - turn.last_delta > OUTPUT_IDLE_S
             if quiet and not turn.pending_delegations and now >= turn.quiet_after:
@@ -436,11 +488,14 @@ def _on_output_audio(turn: Turn, pcm: bytes) -> None:
     if not pcm:
         return
     loud = _rms(pcm) >= SPEECH_RMS
+    if loud:
+        turn.last_activity = turn.last_delta
     if not turn.speaking:
         if not loud:
             return
         turn.speaking = True
-        _stop_mic(turn)
+        if not DUPLEX:
+            _stop_mic(turn)
         _start_playback(turn)
     turn.silent_ms = 0.0 if loud else turn.silent_ms + len(pcm) / (SAMPLE_RATE * 2) * 1000
     if turn.tts_queue is not None:
@@ -448,10 +503,26 @@ def _on_output_audio(turn: Turn, pcm: bytes) -> None:
         turn.output_bytes += len(pcm)
 
 
+def _add_transcript(turn: Turn, role: str, delta: str) -> None:
+    """Collect transcript segments in speaking order. In duplex mode each finished
+    segment is logged as soon as the other side takes over."""
+    if turn.transcript and turn.transcript[-1][0] == role:
+        turn.transcript[-1][1] += delta
+        return
+    if DUPLEX and turn.transcript:
+        _log_segment(*turn.transcript[-1])
+    turn.transcript.append([role, delta])
+
+
+def _log_segment(role: str, text: str) -> None:
+    if text.strip():
+        print(f"📝 You: {text.strip()!r}" if role == "user" else f"💬 Assistant: {text.strip()!r}", flush=True)
+
+
 def _handle_event(turn: Turn, event: Any) -> None:
     etype = getattr(event, "type", None)
     if etype == "session.started":
-        turn.t_started = time.monotonic()
+        turn.t_started = turn.last_activity = time.monotonic()
         turn.started.set()
         sid = getattr(getattr(event, "session", None), "id", "?")
         print(f"🟢 Live session {sid} ready (+{turn.t_started - turn.t0:.2f}s)", flush=True)
@@ -461,19 +532,23 @@ def _handle_event(turn: Turn, event: Any) -> None:
         if not turn.user_text:
             print(f"🗣️  speech detected (+{time.monotonic() - turn.t0:.2f}s)", flush=True)
         turn.user_text += event.delta
-        turn.last_user_delta = time.monotonic()
+        turn.last_user_delta = turn.last_activity = time.monotonic()
+        _add_transcript(turn, "user", event.delta)
     elif etype == "session.output_transcript.delta":
         turn.assistant_text += event.delta
+        _add_transcript(turn, "assistant", event.delta)
     elif etype == "session.delegation.created":
         d = event.delegation
         turn.pending_delegations.add(d.id)
+        turn.last_activity = time.monotonic()
         print(f"🧠 Delegated to {BACKEND_MODEL} ({d.target}, +{time.monotonic() - turn.t0:.2f}s)", flush=True)
     elif etype == "response.event":
         nested = event.event or {}
         ntype = nested.get("type")
         if ntype in ("response.completed", "response.failed", "response.incomplete"):
             turn.pending_delegations.discard(event.delegation_id or "")
-            turn.quiet_after = time.monotonic() + BACKEND_GRACE_S
+            turn.last_activity = time.monotonic()
+            turn.quiet_after = turn.last_activity + BACKEND_GRACE_S
             usage = (nested.get("response") or {}).get("usage") or {}
             print(
                 f"🧠 Backend {ntype.split('.')[-1]} (+{time.monotonic() - turn.t0:.2f}s)"
@@ -533,14 +608,16 @@ async def _run_turn(turn: Turn) -> None:
                 t.cancel()
         turn.finalized.set()
         _finish_device_turn(turn)
-        user, assistant = turn.user_text.strip(), turn.assistant_text.strip()
         now = time.monotonic()
-        if user:
-            print(f"📝 You: {user!r}", flush=True)
-            _history.append((now, "user", user))
-        if assistant:
-            print(f"💬 Assistant: {assistant!r}", flush=True)
-            _history.append((now, "assistant", assistant))
+        if DUPLEX:
+            if turn.transcript:
+                _log_segment(*turn.transcript[-1])  # the others were logged as they ended
+            entries = [(role, text.strip()) for role, text in turn.transcript]
+        else:
+            entries = [("user", turn.user_text.strip()), ("assistant", turn.assistant_text.strip())]
+            for role, text in entries:
+                _log_segment(role, text)
+        _history.extend((now, role, text) for role, text in entries if text)
         del _history[:-HISTORY_MAX]
         print(
             f"✅ Turn done in {now - turn.t0:.1f}s "
@@ -550,7 +627,7 @@ async def _run_turn(turn: Turn) -> None:
 
 
 async def main() -> None:
-    global _client, _openai, _local_ip
+    global _client, _openai, _local_ip, _media_player_key
     _local_ip = _local_ip_for(HOST)
     runner = await _start_http_server()
     _openai = AsyncOpenAI()
@@ -560,6 +637,13 @@ async def main() -> None:
     await client.connect(login=True)
     info = await client.device_info()
     print(f"✅ Connected: {info.name} (ESPHome {info.esphome_version}, mac {info.mac_address})", flush=True)
+    if DUPLEX:
+        entities, _ = await client.list_entities_services()
+        players = [e for e in entities if isinstance(e, MediaPlayerInfo)]
+        if not players:
+            raise SystemExit("❌ Duplex mode plays replies on the device's media player, but it has none. Set DUPLEX=0.")
+        # Newer Voice PE firmware also exposes a Sendspin group player; use the speaker's own.
+        _media_player_key = next((p for p in players if p.name == "Media Player"), players[0]).key
 
     # If a previous run died mid-turn the puck may be stuck waiting; RUN_END is a
     # no-op when it is idle and resets it otherwise.
@@ -571,10 +655,11 @@ async def main() -> None:
         handle_audio=on_audio,
         handle_announcement_finished=on_announcement_finished,
     )
+    mode = "full duplex" if DUPLEX else f"half duplex, follow-up {'on' if CONTINUE_CONVERSATION else 'off'}"
     print(
         f"👂 Listening. {LIVE_MODEL} (voice {LIVE_VOICE}) → {BACKEND_MODEL} "
         f"(reasoning {BACKEND_REASONING_EFFORT}, web search {'on' if BACKEND_WEB_SEARCH else 'off'}, "
-        f"follow-up {'on' if CONTINUE_CONVERSATION else 'off'}). Say the wake word, then talk. Ctrl+C to exit.",
+        f"{mode}). Say the wake word, then talk. Ctrl+C to exit.",
         flush=True,
     )
 
